@@ -644,7 +644,7 @@ class QSpaceAtomFourierLanczos(QL.QSpaceLanczos):
 def load_distributed_atom_fourier_tdscha(
         data_dir, population_id, dyn, T, fine_mesh,
         use_symmetries=True, n_configs=None, final_dyn=None,
-        final_T=None, **kwargs):
+        final_T=None, fourier_weights=True, **kwargs):
     """Build an atom-Fourier Lanczos with a distributed ensemble.
 
     Same contract as ``QSpaceLanczos.load_distributed_tdscha`` -- the ensemble
@@ -665,6 +665,10 @@ def load_distributed_atom_fourier_tdscha(
     ----------
     fine_mesh : tuple(3) of int
         The interpolation mesh, e.g. ``(12, 12, 12)``.
+    fourier_weights : bool
+        If True (default) the ensemble is loaded on the linear-memory path
+        (``qspace_light`` + ``update_weights_fourier``); see
+        ``QSpaceLanczos.load_distributed_tdscha``.
     **kwargs
         Forwarded to :class:`QSpaceAtomFourierLanczos`.
 
@@ -676,5 +680,6 @@ def load_distributed_atom_fourier_tdscha(
         data_dir, population_id, dyn, T,
         lo_to_split=None, use_symmetries=use_symmetries,
         n_configs=n_configs, final_dyn=final_dyn, final_T=final_T,
+        fourier_weights=fourier_weights,
         lanczos_class=QSpaceAtomFourierLanczos, build_on_all_ranks=True,
         fine_mesh=fine_mesh, **kwargs)

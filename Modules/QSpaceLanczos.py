@@ -22,7 +22,6 @@ from __future__ import division
 
 import sys, os
 import time
-import inspect
 import warnings
 import numpy as np
 
@@ -60,46 +59,11 @@ try:
 except ImportError:
     __SPGLIB__ = False
 
-# Capability probes for the two companion packages. The q-space path needs
-# features that only exist in newer CellConstructor / python-sscha releases;
-# the probes let this module degrade with an explicit warning instead of dying
-# on a TypeError or an AttributeError deep inside __init__ when installed next
-# to an older one. They are cheap and evaluated once at import.
-#
-# These will be removed in favour of a version pin in requirements.txt and
-# pyproject.toml once the companion features are released: today no published
-# version of either package exposes them, so a pin cannot be written yet.
-# See CellConstructor PR #126 and python-sscha PR #428.
-
-
-def _cc_has_q_only():
-    try:
-        return "q_only" in inspect.signature(
-            CC.Phonons.Phonons.DiagonalizeSupercell).parameters
-    except (AttributeError, TypeError, ValueError):
-        return False
-
-
-def _ensemble_supports_light():
-    """True if python-sscha exposes the linear q-space ensemble API."""
-    try:
-        return "qspace_light" in inspect.signature(
-            sscha.Ensemble.Ensemble.__init__).parameters
-    except Exception:
-        return False
-
-
-def _ensemble_has_qspace_cache_api(ensemble_cls):
-    """True if the ensemble class can rebuild its q-space caches.
-
-    Accepts the deprecated private name so that a python-sscha predating the
-    public rename still works.
-    """
-    return (hasattr(ensemble_cls, "refresh_qspace_caches_from_real_space")
-            or hasattr(ensemble_cls, "_refresh_qspace_caches_from_real_space"))
-
-
-_CC_HAS_Q_ONLY = _cc_has_q_only()
+# CellConstructor development snapshots of the matching minor release may
+# predate DiagonalizeSupercell(q_only=True): python-sscha probes it once, and
+# without it the q-space path falls back to the dense diagonalization (same
+# numbers, quadratic memory).
+_CC_HAS_Q_ONLY = bool(getattr(sscha.Ensemble, "_CC_HAS_Q_ONLY", False))
 
 
 # Constants
@@ -247,15 +211,9 @@ class QSpaceLanczos(DL.Lanczos):
             return
 
         # == 1. Get q-space eigenmodes ==
-        # q_only=True never allocates the (3N,3N) supercell polarization matrix.
-        # It returns (w_array, mode_iq, mode_band, w_q, pols_q); w_q/pols_q are
-        # bitwise identical to the legacy return_qmodes=True outputs. mode_iq /
-        # mode_band map the sorted supercell mode index k -> (iq, band) and are
-        # kept for Phase F3.
-        # Older CellConstructor releases have no q_only: fall back to
-        # return_qmodes, which computes the same w_q/pols_q but does allocate
-        # the dense (3N,3N). Probing the signature keeps this module usable
-        # against an unpatched CellConstructor instead of raising TypeError.
+        # q_only=True never allocates the (3N,3N) supercell polarization
+        # matrix; w_q / pols_q are bitwise those of return_qmodes=True, and
+        # mode_iq / mode_band map each sorted supercell mode to its (iq, band).
         if _CC_HAS_Q_ONLY:
             w_array, mode_iq, mode_band, w_q, pols_q = self.dyn.DiagonalizeSupercell(
                 q_only=True, lo_to_split=lo_to_split)
@@ -318,20 +276,10 @@ class QSpaceLanczos(DL.Lanczos):
         self._N_eff_global = self.N_eff
         self._N_local = self.N
 
-        # -- Pin the real-space array slots to None --
-        #
-        # As of Phase F2 these arrays are NEVER allocated on the q-space path:
-        # `_init_realspace` is overridden below to a no-op, so the base class
-        # skips the supercell diagonalization, `pols` (3*N_sc x n_modes), the
-        # `psi` working vector (n_modes + n_modes*(n_modes+1)/2 ~ (3N)^2), and
-        # X/Y/u_tilde/f_tilde entirely. They keep their empty scalar-block
-        # defaults; we pin them to None so the downstream None-guards behave:
-        #  * self.psi must be None so run_FT / QSpaceKPM.run_KPM raise their
-        #    explicit ValueError until reset_q() sizes psi at the q-space size.
-        #  * load_distributed_tdscha frees X/Y via `if qlanc.X is not None`.
-        # Everything the q-space algorithm needs lives in X_q, Y_q, pols_q, w_q
-        # and rho. None of QSpaceLanczos / QSpaceKPM / QSpaceHessian ever reads
-        # self.pols / X / Y / u_tilde / f_tilde (verified by grep, Phase F2).
+        # The real-space arrays of the base class are never allocated on the
+        # q-space path (_init_realspace is a no-op): everything lives in X_q,
+        # Y_q, pols_q, w_q and rho. psi stays None until reset_q() sizes it, so
+        # run_FT / run_KPM raise a clear error if it is used too early.
         self.pols = None
         self.psi = None
         self.X = None
@@ -360,39 +308,18 @@ class QSpaceLanczos(DL.Lanczos):
         The forces are the anharmonic residual: f - f_SSCHA - <f - f_SSCHA>,
         matching the preprocessing done in DynamicalLanczos.__init__.
         """
-        # Ensure the q-space caches describe the same current dynamical matrix
-        # as the real-space ensemble data. update_weights() refreshes the
-        # real-space SSCHA forces but historically leaves sscha_forces_qspace
-        # stale; update_weights_fourier() does the converse. Refresh from
-        # real-space only after a real-space update, by Fourier transforming
-        # the real-space arrays themselves: unlike Ensemble.init(), this keeps
-        # the displacements referenced to current_dyn's centroids (init()
-        # would reset them to dyn_0's) and does not clobber rho,
-        # sscha_energies or the u_disps_original baseline. On the
-        # Fourier/light path the q-space cache is already authoritative, so
-        # the refresh is skipped and memory stays O(Nq).
-        qspace_cache_current = bool(getattr(
-            self.ensemble, "_last_weight_update_fourier", False))
-        if self.ensemble.u_disps_qspace is None or not qspace_cache_current:
-            refresh = getattr(
-                self.ensemble, "refresh_qspace_caches_from_real_space",
-                getattr(self.ensemble,
-                        "_refresh_qspace_caches_from_real_space", None))
-            if refresh is None:
-                raise AttributeError(
-                    "This ensemble has no refresh_qspace_caches_from_real_space(): "
-                    "the q-space path needs a python-sscha that provides the "
-                    "q-space cache API (qspace_light / update_weights_fourier). "
-                    "Install the matching python-sscha, or build the Lanczos "
-                    "from a real-space ensemble instead.")
-            if not self.ensemble.fourier_gradient:
-                if Parallel.am_i_the_master():
-                    print("Ensemble checking: computing Fourier transform of "
-                          "displacements and forces...")
-                self.ensemble.fourier_gradient = True
-            # The ensemble raises its own coherence marker: this package must
-            # not reach into Ensemble.__dict__ to flip private state.
-            refresh()
+        # The Fourier caches must describe current_dyn: after the real-space
+        # update_weights they used to keep describing the generating dyn.
+        # refresh_qspace_caches rebuilds them for current_dyn whichever
+        # update ran, without repeating any Fourier transform.
+        if self.ensemble.u_disps_qspace is None:
+            # Ensemble built without the Fourier caches: compute them.
+            if Parallel.am_i_the_master():
+                print("Ensemble checking: computing Fourier transform of "
+                      "displacements and forces...")
+            self.ensemble.fourier_gradient = True
+            self.ensemble.init()
+        self.ensemble.refresh_qspace_caches()
 
         # Unit conversion factors
         # Target: Bohr (u) and Ry/Bohr (f)
@@ -1733,10 +1660,47 @@ def _distributed_slice(rank, n_procs, N_global):
     return start, end
 
 
+def _load_ensemble(data_dir, population_id, dyn, T, n_configs=None,
+                   final_dyn=None, final_T=None, fourier_weights=True):
+    """Load an ensemble from disk and reweight it on ``final_dyn``.
+
+    With ``fourier_weights`` (default) the ensemble is built with
+    ``qspace_light=True``, so the dense (3N, 3N) supercell polarization
+    vectors are never allocated, and reweighted with
+    ``update_weights_fourier``: memory stays linear in the supercell size.
+    ``fourier_weights=False``, or a CellConstructor without
+    ``DiagonalizeSupercell(q_only=True)``, gives a standard ensemble and the
+    real-space ``update_weights``; the weights agree to ~1e-12.
+    """
+    light = fourier_weights and _CC_HAS_Q_ONLY
+    if fourier_weights and not light:
+        warnings.warn(
+            "This CellConstructor has no DiagonalizeSupercell(q_only=True): "
+            "loading a standard ensemble (dense (3N,3N) polarization vectors) "
+            "instead of the linear-memory one. The results are the same.")
+    ensemble = sscha.Ensemble.Ensemble(dyn, T, qspace_light=light)
+    if n_configs is not None:
+        ensemble.load_bin(data_dir, population_id, n_configs=n_configs)
+    else:
+        ensemble.load_bin(data_dir, population_id)
+    if final_dyn is not None:
+        T_new = final_T if final_T is not None else T
+        if light:
+            ensemble.update_weights_fourier(final_dyn, T_new)
+            # Julia keeps the temporaries of the Fourier reweighting until its
+            # next collection: release them now, before X_q / Y_q are built,
+            # or they add to the peak memory of the load.
+            sscha.Ensemble.julia.Main.eval("GC.gc(false)")
+        else:
+            ensemble.update_weights(final_dyn, T_new)
+    return ensemble
+
+
 def _load_distributed_build_everywhere(cls, data_dir, population_id, dyn, T,
                                        lo_to_split=None, use_symmetries=True,
                                        n_configs=None, final_dyn=None,
-                                       final_T=None, **kwargs):
+                                       final_T=None, fourier_weights=True,
+                                       **kwargs):
     """Distribute the configurations by building on every rank, then slicing.
 
     The alternative strategy to the master-builds-and-scatters path, and the
@@ -1761,14 +1725,10 @@ def _load_distributed_build_everywhere(cls, data_dir, population_id, dyn, T,
         mpi4py.MPI.COMM_WORLD.Get_rank()
     n_procs = Parallel.GetNProc()
 
-    ensemble = sscha.Ensemble.Ensemble(dyn, T)
-    if n_configs is not None:
-        ensemble.load_bin(data_dir, population_id, n_configs=n_configs)
-    else:
-        ensemble.load_bin(data_dir, population_id)
-    if final_dyn is not None:
-        ensemble.update_weights(final_dyn,
-                                final_T if final_T is not None else T)
+    ensemble = _load_ensemble(data_dir, population_id, dyn, T,
+                              n_configs=n_configs, final_dyn=final_dyn,
+                              final_T=final_T,
+                              fourier_weights=fourier_weights)
 
     qlanc = cls(ensemble, lo_to_split=lo_to_split, **kwargs)
     qlanc.init(use_symmetries=use_symmetries)
@@ -1834,16 +1794,12 @@ def load_distributed_tdscha(data_dir, population_id, dyn, T, lo_to_split=None,
         Temperature for weight updates. Defaults to T if not specified.
         Use this if the final temperature differs from the ensemble temperature.
     fourier_weights : bool
-        If True (default), build the ensemble in the opt-in light mode
-        (Ensemble(..., qspace_light=True): the (3N,3N) supercell polarization
-        vectors are never materialized) and route the final_dyn weight update
-        through the memory-clean q-space update_weights_fourier, when the
-        Julia Fourier backend is available; otherwise fall back to a standard
-        ensemble + real-space update_weights. Set False to force the legacy
-        behavior exactly (standard ensemble, real-space update, exact bitwise
-        legacy rho, dense Upsilon transient). Direct (non-loader) usage of the
-        light pipeline: Ensemble(dyn, T, qspace_light=True) +
-        update_weights_fourier + QSpaceHessian/QSpaceLanczos.
+        If True (default), build the ensemble with qspace_light=True (the
+        (3N,3N) supercell polarization vectors are never allocated) and
+        reweight it on final_dyn with update_weights_fourier, so the load
+        stays linear in memory. False gives a standard ensemble and the
+        real-space update_weights, i.e. the rho of earlier releases bit for
+        bit; the two agree to ~1e-12. Used by both distribution strategies.
     lanczos_class : type, optional
         The QSpaceLanczos subclass to build. Defaults to QSpaceLanczos. Pass
         ``QSpaceAtomFourierLanczos`` (or use
@@ -1874,93 +1830,21 @@ def load_distributed_tdscha(data_dir, population_id, dyn, T, lo_to_split=None,
     rank = comm.Get_rank()
     n_procs = Parallel.GetNProc()
 
-    # Decide before touching the disk. Whatever fourier_weights says, the
-    # QSpaceLanczos built at the end of this function needs the q-space cache
-    # API on the ensemble: without it _bloch_transform_ensemble raises, and it
-    # raises *after* load_bin and a real-space update_weights have already
-    # spent minutes and a dense Upsilon transient. Failing here keeps the error
-    # cheap and says what to install. The deprecated private name is accepted
-    # so that a python-sscha checkout predating the public rename still works.
-    if not _ensemble_has_qspace_cache_api(sscha.Ensemble.Ensemble):
-        raise AttributeError(
-            "This python-sscha does not expose the q-space cache API "
-            "(refresh_qspace_caches_from_real_space): the q-space Lanczos "
-            "cannot be built from any ensemble it produces. Install the "
-            "q-space python-sscha.")
-
     cls = QSpaceLanczos if lanczos_class is None else lanczos_class
 
     if build_on_all_ranks:
         return _load_distributed_build_everywhere(
             cls, data_dir, population_id, dyn, T, lo_to_split=lo_to_split,
             use_symmetries=use_symmetries, n_configs=n_configs,
-            final_dyn=final_dyn, final_T=final_T, **kwargs)
+            final_dyn=final_dyn, final_T=final_T,
+            fourier_weights=fourier_weights, **kwargs)
 
     if Parallel.am_i_the_master():
         # ========== MASTER (RANK 0) ==========
-        # fourier_weights=True (default): the ensemble is built in the OPT-IN
-        # light mode (Ensemble(..., qspace_light=True)): the (3N,3N) supercell
-        # polarization vectors are never materialized (not even at
-        # construction) and the final_dyn weight update goes through the
-        # memory-clean q-space update_weights_fourier -- the whole load window
-        # stays free of quadratic transients. The light rho is bitwise
-        # identical to the standard fourier path and differs from the
-        # real-space update only at floating-point noise (~1e-12 relative).
-        # It requires the Julia Fourier backend; if that is unavailable we
-        # warn and fall back to a standard ensemble + the real-space
-        # update_weights (exact bitwise legacy rho, dense (3N,3N) transients).
-        # Pass fourier_weights=False to force the legacy behavior exactly.
-        # Two independent capabilities are needed, and __JULIA_EXT__ alone
-        # covers neither reliably: upstream defines it as "juliacall is
-        # importable", not "the runtime works", and it says nothing about
-        # whether this python-sscha even accepts qspace_light. Probing the
-        # constructor signature is what actually decides, and it is what keeps
-        # this loader working against an unpatched python-sscha instead of
-        # raising AttributeError from the frozen-attribute hook.
-        has_light = _ensemble_supports_light()
-        # qspace_light also needs the CellConstructor side: Ensemble.__setattr__
-        # calls DiagonalizeSupercell(q_only=True) as soon as the flag is set, so
-        # building a light ensemble against an unpatched CellConstructor raises
-        # TypeError right there -- before __init__ of this class, hence before
-        # its q_only fallback can do anything about it.
-        use_fourier = fourier_weights and has_light and _CC_HAS_Q_ONLY and \
-            bool(getattr(sscha.Ensemble, "__JULIA_EXT__", False))
-        if fourier_weights and not use_fourier:
-            if not has_light:
-                warnings.warn(
-                    "fourier_weights=True requested but this python-sscha has "
-                    "no Ensemble(qspace_light=...): falling back to a standard "
-                    "ensemble and the real-space update_weights (dense Upsilon "
-                    "transient). Install the q-space python-sscha for the "
-                    "linear-memory path.")
-            elif not _CC_HAS_Q_ONLY:
-                warnings.warn(
-                    "fourier_weights=True requested but this CellConstructor has "
-                    "no DiagonalizeSupercell(q_only=True), so the light ensemble "
-                    "cannot be built: falling back to a standard ensemble and the "
-                    "real-space update_weights (dense Upsilon transient). Install "
-                    "the q-space CellConstructor for the linear-memory path.")
-            else:
-                warnings.warn(
-                    "fourier_weights=True requested but the Julia Fourier backend "
-                    "is unavailable; falling back to a standard ensemble and the "
-                    "real-space update_weights (dense Upsilon transient).")
-        if use_fourier:
-            ensemble = sscha.Ensemble.Ensemble(dyn, T, qspace_light=True)
-        else:
-            ensemble = sscha.Ensemble.Ensemble(dyn, T)
-        if n_configs is not None:
-            ensemble.load_bin(data_dir, population_id, n_configs=n_configs)
-        else:
-            ensemble.load_bin(data_dir, population_id)
-
-        # Update weights if final_dyn is provided.
-        if final_dyn is not None:
-            T_for_update = final_T if final_T is not None else T
-            if use_fourier:
-                ensemble.update_weights_fourier(final_dyn, T_for_update)
-            else:
-                ensemble.update_weights(final_dyn, T_for_update)
+        ensemble = _load_ensemble(data_dir, population_id, dyn, T,
+                                  n_configs=n_configs, final_dyn=final_dyn,
+                                  final_T=final_T,
+                                  fourier_weights=fourier_weights)
 
         qlanc = cls(ensemble, lo_to_split=lo_to_split, **kwargs)
         qlanc.init(use_symmetries=use_symmetries)

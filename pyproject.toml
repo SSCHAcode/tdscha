@@ -32,8 +32,8 @@ dependencies = [
     "numpy",
     "ase",
     "scipy",
-	"cellconstructor",
-	"python-sscha"
+    "cellconstructor>=1.7,<1.8",
+    "python-sscha>=1.7,<1.8",
     # If any of your Python extensions had an *additional* dependency
     # other than numpy, ase, or scipy (and not a system library like BLAS/LAPACK),
     # it would go here.

@@ -1354,13 +1354,10 @@ def load_distributed_hessian(data_dir, population_id, dyn, T, lo_to_split=None,
     ignore_v4 : bool
         If True, exclude quartic (D4) anharmonic contributions.
     fourier_weights : bool
-        If True (default), the ensemble is built in the opt-in light mode
-        (Ensemble(..., qspace_light=True): no (3N,3N) supercell polarization
-        vectors, not even at construction) and the final_dyn weight update
-        uses the memory-clean q-space update_weights_fourier, when the Julia
-        Fourier backend is available; otherwise falls back to a standard
-        ensemble + the real-space update_weights. Set False to force the
-        legacy behavior exactly.
+        If True (default), load on the linear-memory path (qspace_light
+        ensemble, update_weights_fourier); False gives the standard ensemble
+        and the real-space update_weights. See
+        QSpaceLanczos.load_distributed_tdscha.
     **kwargs
         Additional arguments passed to QSpaceLanczos.
 
