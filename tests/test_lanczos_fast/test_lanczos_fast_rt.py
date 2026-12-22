@@ -1,6 +1,7 @@
 from __future__ import print_function
 
 import numpy as np
+import pytest
 
 import cellconstructor as CC
 import cellconstructor.Phonons
@@ -23,9 +24,9 @@ def checkcompile():
         os.system("D=$PWD; cd {}; make; cd $D;".format(CDIR))
 
 
-def test_lanczos():
+def test_lanczos(tmp_path, monkeypatch):
     total_path = os.path.dirname(os.path.abspath(__file__))
-    os.chdir(total_path)
+    monkeypatch.chdir(total_path)
 
     # Compile the C/C++ code if it does not exists
     checkcompile()
@@ -36,10 +37,6 @@ def test_lanczos():
     dyn = CC.Phonons.Phonons("data/dyn_gen_pop1_", NQIRR)
     ens = sscha.Ensemble.Ensemble(dyn, T)
     ens.load_bin("data", 1)
-    
-
-    # Prepare the test c code
-    dirname = "test_c_code_lanczos"
 
     lanc = DL.Lanczos(ens)
     N_STEPS = 5
@@ -50,8 +47,9 @@ def test_lanczos():
     lanc.prepare_mode(10)
 
     # Save everything for the c code execution
-    lanc.prepare_input_files("mode10", N_STEPS, directory = dirname)
-    lanc.run_FT(2*N_STEPS, save_dir = 'normal', debug = False)
+    lanc.prepare_input_files("mode10", N_STEPS, directory=tmp_path)
+    np.testing.assert_array_equal(np.loadtxt(tmp_path / "mode10.freqs"), lanc.w)
+    lanc.run_FT(2*N_STEPS, save_dir=tmp_path / "normal", debug=False)
 
 #     # Run the lanczos with the C++ program
 #     os.system("cd {} && ../{} mode10 > log && cd ..".format(dirname, EXE))
@@ -84,4 +82,4 @@ def test_lanczos():
 
 
 if __name__ == "__main__":
-    test_lanczos()
+    sys.exit(pytest.main([__file__]))
