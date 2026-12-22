@@ -15,17 +15,17 @@ from tdscha.Parallel import pprint as print
 import sys, os
 import mpi4py
 
-def test_lanczos():
+def test_lanczos(tmp_path):
     total_path = os.path.dirname(os.path.abspath(__file__))
-    os.chdir(total_path)
+    data_dir = os.path.join(total_path, "data")
 
 
     T = 250
     NQIRR = 3
 
-    dyn = CC.Phonons.Phonons("data/dyn_gen_pop1_", NQIRR)
+    dyn = CC.Phonons.Phonons(os.path.join(data_dir, "dyn_gen_pop1_"), NQIRR)
     ens = sscha.Ensemble.Ensemble(dyn, T)
-    ens.load_bin("data", 1)
+    ens.load_bin(data_dir, 1)
     
 
     lanc = DL.Lanczos(ens, use_wigner=False)
@@ -37,7 +37,7 @@ def test_lanczos():
     lanc.init(use_symmetries = True)
     lanc.prepare_mode(10)
 
-    lanc.run_FT(2*N_STEPS, save_dir = 'julia', debug = False)
+    lanc.run_FT(2*N_STEPS, save_dir = str(tmp_path), debug = False)
 
     # HARDCODE the last c value
     C_LAST_GOOD = 6.59744344e-07
@@ -46,4 +46,4 @@ def test_lanczos():
 
 
 if __name__ == "__main__":
-    test_lanczos()
+    test_lanczos(os.path.join(os.path.dirname(os.path.abspath(__file__)), "julia"))

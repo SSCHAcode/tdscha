@@ -17,20 +17,17 @@ import mpi4py
 
 
 
-def test_lanczos():
+def test_lanczos(tmp_path):
     total_path = os.path.dirname(os.path.abspath(__file__))
-    os.chdir(total_path)
+    data_dir = os.path.join(total_path, "data")
 
     T = 250
     NQIRR = 3
 
-    dyn = CC.Phonons.Phonons("data/dyn_gen_pop1_", NQIRR)
+    dyn = CC.Phonons.Phonons(os.path.join(data_dir, "dyn_gen_pop1_"), NQIRR)
     ens = sscha.Ensemble.Ensemble(dyn, T)
-    ens.load_bin("data", 1)
-    
-    save_dir = 'lanc_wigner'
-    if not os.path.isdir(save_dir):
-        os.mkdir(save_dir)
+    ens.load_bin(data_dir, 1)
+
 
     lanc = DL.Lanczos(ens)
     N_STEPS = 5
@@ -41,8 +38,8 @@ def test_lanczos():
     lanc.init(use_symmetries = True)
     lanc.prepare_mode(10)
 
-    lanc.run_FT(2 * N_STEPS, save_dir = 'wigner_nowigner_julia', debug = False, run_simm = lanc.use_wigner, prefix = 'lanczos_wigner')
+    lanc.run_FT(2 * N_STEPS, save_dir = str(tmp_path), debug = False, run_simm = lanc.use_wigner, prefix = 'lanczos_wigner')
 
 
 if __name__ == "__main__":
-    test_lanczos()
+    test_lanczos(os.path.join(os.path.dirname(os.path.abspath(__file__)), "wigner_nowigner_julia"))
